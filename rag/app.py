@@ -4,12 +4,9 @@ import tempfile
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_groq import ChatGroq
 from groq import NotFoundError
-from langchain_chroma import Chroma
+from pypdf import PdfReader
 
 
 def get_groq_api_key() -> str | None:
@@ -417,60 +414,56 @@ if analyze_pressed:
 
         st.info("Preparing your documents for analysis.")
 
-        documents = []
-
         try:
-            loader = PyPDFLoader(resume_path)
-            documents.extend(loader.load())
+            resume_text = "\n\n".join(
+                page.extract_text() or "" for page in PdfReader(resume_path).pages
+            ).strip()
         except Exception as e:
             st.error(f"Resume PDF Error:\n{e}")
             st.stop()
 
         try:
-            loader = PyPDFLoader(jd_path)
-            documents.extend(loader.load())
+            jd_text = "\n\n".join(
+                page.extract_text() or "" for page in PdfReader(jd_path).pages
+            ).strip()
         except Exception as e:
             st.error(f"Job Description PDF Error:\n{e}")
             st.stop()
 
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=500,
-            chunk_overlap=100
-        )
-
-        docs = splitter.split_documents(documents)
-
-        embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2"
-)
-
-        db = Chroma.from_documents(
-            documents=docs,
-            embedding=embeddings
-        )
-
-        retriever = db.as_retriever(search_kwargs={"k": 5})
-
-        context = "\n\n".join(
-            [doc.page_content for doc in retriever.invoke("Compare resume with job description.")]
-        )
+        if not resume_text:
+            st.error("No readable text was found in the resume PDF.")
+            st.stop()
+        if not jd_text:
+            st.error("No readable text was found in the job description PDF.")
+            st.stop()
 
         prompt = f"""
 You are an ATS Resume Analyzer.
 
-Analyze the resume against the job description and provide:
+Compare only the candidate's resume with the job description. Keep the two sources
+separate: requirements in the job description are not evidence that the candidate
+has those skills. Use only facts stated in the documents; do not invent experience,
+skills, qualifications, or achievements. Treat a requirement as missing only when
+it is not supported by the resume, and distinguish "not stated" from "does not have."
 
-    Return the answer in this exact structure:
+Calculate the ATS Score from 0 to 100 based on how well the resume demonstrates
+the job's stated required and preferred qualifications. Do not award points for
+information that appears only in the job description. Keep the score consistent
+with the missing skills and weaknesses.
 
-    ATS Score: <number out of 100>
-    Matching Skills: <comma-separated list>
-    Missing Skills: <comma-separated list>
-    Strengths: <short paragraph>
-    Weaknesses: <short paragraph>
-    Suggestions: <bullet list or short paragraph>
+Return the answer in this exact structure:
+ATS Score: <integer from 0 to 100>
+Matching Skills: <comma-separated list, or None identified>
+Missing Skills: <comma-separated list, or None identified>
+Strengths: <short paragraph grounded in the resume>
+Weaknesses: <short paragraph grounded in the comparison>
+Suggestions: <specific, truthful improvements; do not suggest claiming skills the resume does not support>
 
-Context:
-{context}
+RESUME (candidate evidence):
+{resume_text}
+
+JOB DESCRIPTION (role requirements):
+{jd_text}
 """
 
         llm = ChatGroq(
@@ -500,10 +493,17 @@ Context:
             score_match = re.search(r"ATS Score:\s*(\d{1,3})", text, re.I)
             if score_match:
                 return max(0, min(100, int(score_match.group(1))))
-            fallback = re.search(r"\b(\d{1,3})\b", text)
-            return max(0, min(100, int(fallback.group(1)))) if fallback else 0
+            return None
 
         ats_score = extract_score(response.content)
+        if ats_score is None:
+            st.error(
+                "The AI response did not include a valid ATS Score. "
+                "Review the complete analysis below instead of showing an incorrect score."
+            )
+            st.markdown(response.content)
+            st.stop()
+
         matching_skills = extract_section(response.content, "Matching Skills")
         missing_skills = extract_section(response.content, "Missing Skills")
         strengths = extract_section(response.content, "Strengths")
